@@ -39,7 +39,7 @@ async def handle_end_call(params: FunctionCallParams):
     await params.llm.push_frame(EndTaskFrame(), FrameDirection.UPSTREAM)
 
 
-async def run_bot(transport: BaseTransport, handle_sigint: bool) -> None:
+async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: dict = None) -> None:
     """Run the voice bot with the given parameters."""
 
     stt = DeepgramSTTService(api_key=os.getenv("DEEPGRAM_API_KEY"))
@@ -66,13 +66,56 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool) -> None:
 
     tools = ToolsSchema(standard_tools=[end_call_function])
 
+    # Extract patient information from request or use defaults
+    logger.info(f"Patient info: {patient_info}")
+    if patient_info is None:
+        patient_info = {}
+    
+    # Insurance Information
+    insurance_company = patient_info.get("insurance_company", "[No Insurance Company Provided]")
+    goal = patient_info.get("goal", "whether the procedure at the provider is covered by the insurance company")
+    
+    # Patient Information
+    patient_name = patient_info.get("name", "[No Name Provided]")
+    date_of_birth = patient_info.get("date_of_birth", "[No Date of Birth Provided]")
+    mbi = patient_info.get("mbi", "[No Medicare Beneficiary Identifier Provided]")
+    group_number = patient_info.get("group_number", "[No Group Number Provided]")
+    member_id = patient_info.get("member_id", "[No Member ID Provided]")
+    
+    # Provider Information
+    npi = patient_info.get("npi", "[No National Provider Identifier Provided]")
+    tin = patient_info.get("tin", "[No Taxpayer Identification Number Provided]")
+
+    # Procedure Information
+    procedure_name = patient_info.get("procedure_name", "[No Procedure Name Provided]")
+    procedure_cpt_code = patient_info.get("procedure_cpt_code", "[No Procedure CPT Code Provided]")
+
+    # Create dynamic IVR prompt with patient information
+    ivr_prompt = f"""You are calling {insurance_company} insurance company on behalf of {patient_name}. Your goal is to figure out {goal}. Once you have received that information, call the end_call function with the reason 'Call completed' to end the call.
+
+    Relevant information:
+
+    Patient Information:
+    - Patient Name: {patient_name}
+    - Date of birth: {date_of_birth}
+    - Medicare Beneficiary Identifier: {mbi}
+    - Group Number: {group_number}
+    - Member ID: {member_id} 
+
+    Provider Information:
+    - National Provider Identifier: {npi}
+    - Taxpayer Identification Number: {tin}
+    
+    Procedure Information:
+    - Procedure Name: {procedure_name}
+    - Procedure CPT Code: {procedure_cpt_code}"""
+
+
+    logger.info(f"IVR prompt: {ivr_prompt}")
+    
     ivr_navigator = IVRNavigator(
         llm=llm,
-        ivr_prompt="""You are calling Daily Pharmacy on behalf of Mark Backman. Your goal is to obtain status of his prescription and whether it's ready for pickup. Once you have received that information, call the end_call function with the reason 'Call completed' to end the call.
-
-Relevant information:
-- Date of birth: 01/01/1970
-- Prescription number: 1234567""",
+        ivr_prompt=ivr_prompt,
     )
 
     context = OpenAILLMContext(tools=tools)
@@ -217,4 +260,7 @@ async def bot(runner_args: RunnerArguments):
     # Store body data in transport for access in event handlers
     transport._body_data = body_data
 
-    await run_bot(transport, runner_args.handle_sigint)
+    # Extract patient information from body_data
+    patient_info = body_data.get("patient_info", {})
+    
+    await run_bot(transport, runner_args.handle_sigint, patient_info)

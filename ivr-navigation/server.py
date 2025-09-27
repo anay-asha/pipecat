@@ -19,6 +19,7 @@ to ensure consistency between local and cloud deployments.
 import asyncio
 import json
 import os
+import time
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -27,12 +28,99 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from loguru import logger
-from pipecat.runner.daily import configure
+# Removed: from pipecat.runner.daily import configure  # Not HIPAA compatible
 from pipecat.runner.types import DailyRunnerArguments
 
 from bot import bot as bot_function
 
 load_dotenv()
+
+# ----------------- HIPAA-Compatible Daily Room Creation ----------------- #
+
+async def create_hipaa_compliant_daily_room(session: aiohttp.ClientSession, sip_caller_phone: str):
+    """Create a Daily room that's compatible with HIPAA mode.
+    
+    The key difference from pipecat's configure() function:
+    - We DON'T pass a 'name' parameter (HIPAA requires random names)
+    - We make direct API calls to Daily instead of using pipecat's helper
+    - We maintain the same SIP dial-out functionality
+    
+    Args:
+        session: aiohttp ClientSession for API requests
+        sip_caller_phone: Phone number for SIP configuration
+        
+    Returns:
+        Object with room_url and token attributes (same interface as configure())
+    """
+    daily_api_key = os.getenv("DAILY_API_KEY")
+    daily_api_url = os.getenv("DAILY_API_URL", "https://api.daily.co/v1")
+    
+    if not daily_api_key:
+        raise Exception("DAILY_API_KEY environment variable is required")
+    
+    # Step 1: Create room WITHOUT specifying name (HIPAA requirement)
+    room_payload = {
+        "properties": {
+            "enable_dialout": True,  # CRITICAL: Enable dialout capability
+            "sip": {
+                "display_name": "IVR Navigation Bot",
+                "video": False,
+                "sip_mode": "dial-in"  # Based on your account's requirements
+            },
+            "exp": int(time.time()) + (60 * 60)  # Room expires in 1 hour
+        }
+        # CRITICAL: No "name" field - Daily generates random HIPAA-compliant name
+    }
+    
+    async with session.post(
+        f"{daily_api_url}/rooms",
+        headers={
+            "Authorization": f"Bearer {daily_api_key}",
+            "Content-Type": "application/json"
+        },
+        json=room_payload
+    ) as response:
+        if response.status != 200:
+            error_text = await response.text()
+            raise Exception(f"Failed to create Daily room (status: {response.status}): {error_text}")
+        
+        room_data = await response.json()
+        room_name = room_data["name"]  # Daily generated this randomly
+        room_url = room_data["url"]
+        logger.debug(f"Created HIPAA-compliant room: {room_name}")
+    
+    # Step 2: Create meeting token for the room
+    token_payload = {
+        "properties": {
+            "room_name": room_name,
+            "is_owner": True,
+            # "user_session_timeout": 3600,  # 1 hour session timeout
+            # "enable_dialout": True  # Explicit dialout permission
+        }
+    }
+    
+    async with session.post(
+        f"{daily_api_url}/meeting-tokens",
+        headers={
+            "Authorization": f"Bearer {daily_api_key}",
+            "Content-Type": "application/json"
+        },
+        json=token_payload
+    ) as response:
+        if response.status != 200:
+            error_text = await response.text()
+            raise Exception(f"Failed to create meeting token (status: {response.status}): {error_text}")
+        
+        token_data = await response.json()
+        token = token_data["token"]
+    
+    # Return same interface as pipecat's configure() function
+    class RoomDetails:
+        def __init__(self, room_url: str, token: str):
+            self.room_url = room_url
+            self.token = token
+    
+    return RoomDetails(room_url, token)
 
 # ----------------- API ----------------- #
 
@@ -86,10 +174,10 @@ async def handle_dial_out_request(request: Request) -> JSONResponse:
         phone_number = str(data["dialout_settings"]["phone_number"])
         logger.debug(f"Processing dial-out to {phone_number}")
 
-        # Create a Daily room with dial-out capabilities
+        # Create a Daily room with dial-out capabilities (HIPAA compatible)
         try:
-            # Use sip_caller_phone for room configuration (this sets up SIP capabilities)
-            room_details = await configure(request.app.state.session, sip_caller_phone=phone_number)
+            # Use HIPAA-compatible room creation (no custom name, lets Daily generate random name)
+            room_details = await create_hipaa_compliant_daily_room(request.app.state.session, sip_caller_phone=phone_number)
         except Exception as e:
             logger.error(f"Error creating Daily room: {e}")
             raise HTTPException(status_code=500, detail=f"Failed to create Daily room: {str(e)}")
