@@ -12,6 +12,8 @@ Daily PSTN Dial-out Bot.
 import os
 import time
 from typing import Any
+import random
+import string
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -32,12 +34,26 @@ from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.transports.daily.transport import DailyParams, DailyTransport
+from pipecat.processors.transcript_processor import TranscriptProcessor
 
 load_dotenv()
 
 
 async def handle_end_call(params: FunctionCallParams):
+    reason = params.arguments.get("reason", "Unknown")
+    success = params.arguments.get("success", False)
+    call_key = params.arguments.get("call_key", "Unknown")
+    logger.info(f"Ending call with reason: {reason}, call was successful: {success}")
+    try:
+        with open(f"transcripts/transcript_{call_key}.txt", "a") as f:
+            timestamp = time.strftime('%Y-%m-%d %H:%M:%S')
+            f.write(f"[{timestamp}] END CALL: {reason}\n")
+            f.flush()  # Ensure immediate write
+        logger.info(f"End call written to file: {reason}")
+    except Exception as e:
+        logger.error(f"Failed to write end call: {e}")
     await params.llm.push_frame(EndTaskFrame(), FrameDirection.UPSTREAM)
+
 
 
 async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: dict = None) -> None:
@@ -59,10 +75,18 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
         properties={
             "reason": {
                 "type": "string",
-                "description": "The reason for ending the call",
+                "description": "A descriptive summary answering either the goal of the call if or the reason for the failure",
+            },
+            "success": {
+                "type": "boolean",
+                "description": "Whether the goal was achieved or not.",
+            },
+            "call_key": {
+                "type": "string",
+                "description": "The call key provided.",
             },
         },
-        required=["reason"],
+        required=["reason", "success"],
     )
 
     tools = ToolsSchema(standard_tools=[end_call_function])
@@ -91,23 +115,27 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
     procedure_name = patient_info.get("procedure_name", "[No Procedure Name Provided]")
     procedure_cpt_code = patient_info.get("procedure_cpt_code", "[No Procedure CPT Code Provided]")
 
-    # Create dynamic IVR prompt with patient information
-    ivr_prompt = f"""You are calling {insurance_company} insurance company on behalf of {patient_name}. Your goal is to figure out {goal}. Once there is no more information to gather, call the end_call function with the reason 'Call completed' to end the call.
+    # Call Key
+    call_key = ''.join(random.choices(string.ascii_letters + string.digits, k=4))
+    call_key = patient_info.get("call_key", "")
 
-    Patient Information:
+    # Create dynamic IVR prompt with patient information
+    ivr_prompt = f"""You are calling {insurance_company} insurance company on behalf of a care provider. Your goal is to figure out {goal}. 
+
+    Call the end_call function when you are not able to make any progress or you have gathered all the information you need to answer the goal or if the operator leaves the call. Call the end_call function with the success of the goal and the reason for the success or failure. 
+
+    Relevant information:
     - Patient Name: {patient_name}
     - Date of birth: {date_of_birth}
     - Medicare Beneficiary Identifier: {mbi}
     - Group Number: {group_number}
     - Member ID: {member_id} 
-
-    Provider Information:
     - National Provider Identifier: {npi}
     - Taxpayer Identification Number: {tin}
-    
-    Procedure Information:
     - Procedure Name: {procedure_name}
-    - Procedure CPT Code: {procedure_cpt_code}"""
+    - Procedure CPT Code: {procedure_cpt_code}
+    - Call Key: {call_key}"""
+
 
 
     logger.info(f"IVR prompt: {ivr_prompt}")
@@ -120,14 +148,19 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
     context = OpenAILLMContext(tools=tools)
     context_aggregator = llm.create_context_aggregator(context)
 
+    transcript = TranscriptProcessor()
+
+
     pipeline = Pipeline(
         [
             transport.input(),
             stt,
+            transcript.user(),              # Captures user transcripts
             context_aggregator.user(),
             ivr_navigator,
             tts,
             transport.output(),
+            transcript.assistant(),         # Captures assistant transcripts
             context_aggregator.assistant(),
         ]
     )
@@ -165,17 +198,6 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
         body_data = getattr(transport, "_body_data", {})
         dialout_settings = body_data.get("dialout_settings", {})
         
-        # Create log file for this call
-        call_id = body_data.get("call_id", "unknown")
-        log_file = f"call_log_{call_id}.txt"
-        with open(log_file, "w") as f:
-            f.write(f"Call Log for {call_id}\n")
-            f.write(f"Phone: {dialout_settings.get('phone_number', 'Unknown')}\n")
-            f.write(f"Patient: {body_data.get('patient_info', {}).get('name', 'Unknown')}\n")
-            f.write(f"Started: {time.time()}\n")
-            f.write("="*50 + "\n\n")
-        logger.info(f"Created call log file: {log_file}")
-
         if not dialout_settings.get("phone_number"):
             logger.error("Dial-out phone number not found in the dial-out settings")
             return
@@ -231,22 +253,18 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
 
     @transport.event_handler("on_participant_left")
     async def on_participant_left(transport, participant, reason):
-        logger.debug(f"Participant left: {participant}, reason: {reason}")
-        
-        # Write final log entry
-        body_data = getattr(transport, "_body_data", {})
-        call_id = body_data.get("call_id", "unknown")
-        log_file = f"call_log_{call_id}.txt"
-        try:
-            with open(log_file, "a") as f:
-                f.write(f"\nCall ended: {time.time()}\n")
-                f.write(f"Reason: {reason}\n")
-                f.write("="*50 + "\n")
-            logger.info(f"Call log completed: {log_file}")
-        except:
-            pass
-            
+        logger.debug(f"Participant left: {participant}, reason: {reason}") 
         await task.cancel()
+
+    @transcript.event_handler("on_transcript_update")
+    async def handle_transcript_update(processor, frame):
+        # Each message contains role (user/assistant), content, and timestamp
+        for message in frame.messages:
+            print(f"[{message.timestamp}] {message.role}: {message.content}")
+            # write to file
+            with open(f"transcripts/transcript_{call_key}.txt", "a") as f:
+                f.write(f"[{message.timestamp}] {message.role}: {message.content}\n")
+                f.flush()
 
     runner = PipelineRunner(handle_sigint=handle_sigint)
     await runner.run(task)
