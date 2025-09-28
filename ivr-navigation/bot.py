@@ -254,6 +254,7 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
     @transport.event_handler("on_participant_left")
     async def on_participant_left(transport, participant, reason):
         logger.debug(f"Participant left: {participant}, reason: {reason}") 
+        time.sleep(20) # time for ivr to call the end_call function
         await task.cancel()
 
     @transcript.event_handler("on_transcript_update")
