@@ -20,6 +20,7 @@ import asyncio
 import json
 import os
 import time
+import uuid
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -172,7 +173,8 @@ async def handle_dial_out_request(request: Request) -> JSONResponse:
 
         # Extract the phone number we want to dial out to
         phone_number = str(data["dialout_settings"]["phone_number"])
-        logger.debug(f"Processing dial-out to {phone_number}")
+        call_id = str(uuid.uuid4())[:8]  # Short call ID
+        logger.debug(f"Processing dial-out to {phone_number} - Call ID: {call_id}")
 
         # Create a Daily room with dial-out capabilities (HIPAA compatible)
         try:
@@ -198,6 +200,7 @@ async def handle_dial_out_request(request: Request) -> JSONResponse:
                 **data,  # Original request data (dialout_settings)
                 "room_url": room_url,
                 "token": token,
+                "call_id": call_id,  # Add call_id for logging
             }
 
             if environment == "production":
@@ -263,7 +266,12 @@ async def handle_dial_out_request(request: Request) -> JSONResponse:
         raise HTTPException(status_code=500, detail=f"Server error: {str(e)}")
 
     # Return room details for monitoring
-    return JSONResponse({"room_url": room_url, "token": token})
+    return JSONResponse({
+        "room_url": room_url, 
+        "token": token, 
+        "call_id": call_id,
+        "log_file": f"call_log_{call_id}.txt"
+    })
 
 
 @app.post("/start_bot")

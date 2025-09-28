@@ -10,6 +10,7 @@ Daily PSTN Dial-out Bot.
 """
 
 import os
+import time
 from typing import Any
 
 from dotenv import load_dotenv
@@ -91,9 +92,7 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
     procedure_cpt_code = patient_info.get("procedure_cpt_code", "[No Procedure CPT Code Provided]")
 
     # Create dynamic IVR prompt with patient information
-    ivr_prompt = f"""You are calling {insurance_company} insurance company on behalf of {patient_name}. Your goal is to figure out {goal}. Once you have received that information, call the end_call function with the reason 'Call completed' to end the call.
-
-    Relevant information:
+    ivr_prompt = f"""You are calling {insurance_company} insurance company on behalf of {patient_name}. Your goal is to figure out {goal}. Once there is no more information to gather, call the end_call function with the reason 'Call completed' to end the call.
 
     Patient Information:
     - Patient Name: {patient_name}
@@ -165,6 +164,17 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
         # Extract dialout settings from transport's body data
         body_data = getattr(transport, "_body_data", {})
         dialout_settings = body_data.get("dialout_settings", {})
+        
+        # Create log file for this call
+        call_id = body_data.get("call_id", "unknown")
+        log_file = f"call_log_{call_id}.txt"
+        with open(log_file, "w") as f:
+            f.write(f"Call Log for {call_id}\n")
+            f.write(f"Phone: {dialout_settings.get('phone_number', 'Unknown')}\n")
+            f.write(f"Patient: {body_data.get('patient_info', {}).get('name', 'Unknown')}\n")
+            f.write(f"Started: {time.time()}\n")
+            f.write("="*50 + "\n\n")
+        logger.info(f"Created call log file: {log_file}")
 
         if not dialout_settings.get("phone_number"):
             logger.error("Dial-out phone number not found in the dial-out settings")
@@ -222,6 +232,20 @@ async def run_bot(transport: BaseTransport, handle_sigint: bool, patient_info: d
     @transport.event_handler("on_participant_left")
     async def on_participant_left(transport, participant, reason):
         logger.debug(f"Participant left: {participant}, reason: {reason}")
+        
+        # Write final log entry
+        body_data = getattr(transport, "_body_data", {})
+        call_id = body_data.get("call_id", "unknown")
+        log_file = f"call_log_{call_id}.txt"
+        try:
+            with open(log_file, "a") as f:
+                f.write(f"\nCall ended: {time.time()}\n")
+                f.write(f"Reason: {reason}\n")
+                f.write("="*50 + "\n")
+            logger.info(f"Call log completed: {log_file}")
+        except:
+            pass
+            
         await task.cancel()
 
     runner = PipelineRunner(handle_sigint=handle_sigint)
